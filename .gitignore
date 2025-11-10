@@ -1,0 +1,6 @@
+__pycache__/
+*.ckpt
+data/DiffInt_crossdock_data/
+*.zip
+*.tar.gz
+logs/
