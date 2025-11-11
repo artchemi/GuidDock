@@ -200,7 +200,7 @@ class ConditionalDDPM(EnVariationalDiffusion):
         return -self.subspace_dimensionality(num_nodes) * \
                np.log(self.norm_values[0])
 
-    def forward(self, ligand, pocket, return_info=False):
+    def forward(self, ligand, pocket, return_info=False, return_epsilons=False):
         """
         Computes the loss and NLL terms
         """
@@ -317,6 +317,9 @@ class ConditionalDDPM(EnVariationalDiffusion):
                 net_out_lig[:, self.n_dims:].abs().mean(1), ligand['mask'],
                 dim=0).mean(),
         }
+        if return_epsilons:
+            info['epsilons'] = eps_t_lig
+            info['pred_eps'] = net_out_lig
         loss_terms = (delta_log_px, error_t_lig, torch.tensor(0.0), SNR_weight,
                       loss_0_x_ligand, torch.tensor(0.0), loss_0_h,
                       neg_log_constants, kl_prior, log_pN,

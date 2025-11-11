@@ -143,6 +143,7 @@ class MoleculeProperties:
     def calculate_sa(rdmol):
         sa = calculateScore(rdmol)
         return round((10 - sa) / 9, 2)  # from pocket2mol
+        # return sa
 
     @staticmethod
     def calculate_logp(rdmol):

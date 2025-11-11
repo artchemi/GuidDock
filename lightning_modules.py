@@ -1034,6 +1034,183 @@ class LigandPocketDDPM(pl.LightningModule):
             print(f'Clipped gradient with value {grad_norm:.1f} '
                   f'while allowed {max_grad_norm:.1f}')
 
+    def fine_tune_with_rl(self, pocket, optimizer=None, n_steps=100,
+                          samples_per_step=16, reward_fn=None,
+                          baseline_decay=0.95, clip_grad_val=None,
+                          device=None):
+        """Fine-tune the diffusion model using a simple policy-gradient (REINFORCE) scheme.
+
+        This method treats the conditional sampler as the policy and uses
+        the model's own NLL estimate (computed by `self.forward`) as an
+        approximation of -log p(x). The objective maximized is
+        E[R log p(x)] so the loss minimized is -E[R log p(x)]. Using
+        log p(x) ~ -NLL leads to the surrogate loss: loss = mean((baseline - R) * NLL).
+
+        Args:
+            pocket: a pocket dict (same structure as used by `sample_given_pocket`)
+            optimizer: optimizer to use (if None, a default AdamW is created)
+            n_steps: number of gradient steps to take
+            samples_per_step: how many samples to draw per gradient step
+            reward_fn: a callable(list_of_rdkit_mols) -> torch.Tensor of shape (n_samples,)
+                If None, a simple validity-based reward is used (1 for valid molecule, 0 otherwise).
+            baseline_decay: decay for running baseline estimator in [0,1)
+            clip_grad_val: if provided, gradient clipping value
+            device: device to run on (defaults to self.device)
+        
+        Notes:
+            - This is a simple, general-purpose RL wrapper. For production use
+              you will likely want a more sophisticated reward, batching, and
+              numerical-stability handling (e.g., normalize rewards, use advantage
+              estimators, entropy regularization, etc.).
+        """
+        import torch
+        from torch_scatter import scatter_add, scatter_mean
+        from analysis.molecule_builder import build_molecule, process_molecule
+        import utils
+
+        device = device or self.device
+        self.train()
+
+        if optimizer is None:
+            optimizer = torch.optim.AdamW(self.ddpm.parameters(), lr=self.lr)
+
+        if reward_fn is None:
+            reward_fn = self._qed_sas_reward
+
+        # running baseline for variance reduction
+        if not hasattr(self, 'rl_baseline'):
+            self.rl_baseline = 0.0
+
+        for step in range(n_steps):
+            # Draw samples from the conditional sampler
+            # sample number of ligand nodes conditioned on pocket sizes
+            num_nodes_lig = self.ddpm.size_distribution.sample_conditional(
+                n1=None, n2=pocket['size'])
+
+            xh_lig, xh_pocket, lig_mask, pocket_mask = self.ddpm.sample_given_pocket(
+                pocket, num_nodes_lig, timesteps=None)
+
+            # align centers (same trick as in test_single)
+            pocket_com_before = scatter_mean(pocket['x'], pocket['mask'], dim=0)
+            pocket_com_after = scatter_mean(xh_pocket[:, :self.x_dims], pocket_mask, dim=0)
+            xh_pocket[:, :self.x_dims] += (pocket_com_before - pocket_com_after)[pocket_mask]
+            xh_lig[:, :self.x_dims] += (pocket_com_before - pocket_com_after)[lig_mask]
+
+            # Build RDKit molecules for reward computation
+            x_coords_list = utils.batch_to_list(xh_lig[:, :self.x_dims].cpu(), lig_mask.cpu())
+            atom_types_list = utils.batch_to_list(xh_lig[:, self.x_dims:].argmax(1).cpu(), lig_mask.cpu())
+
+            rdkit_mols = []
+            for coords, atom_types in zip(x_coords_list, atom_types_list):
+                mol = build_molecule(coords, atom_types, self.dataset_info, add_coords=True)
+                # keep raw mol; reward_fn may further process & sanitize
+                rdkit_mols.append(mol)
+
+            # Compute rewards (torch tensor on device)
+            rewards = reward_fn(rdkit_mols)
+            if not isinstance(rewards, torch.Tensor):
+                rewards = torch.tensor(rewards, dtype=torch.float32, device=device)
+            else:
+                rewards = rewards.to(device)
+
+            # Prepare a data dict compatible with self.forward to obtain NLLs
+            # Compute per-sample node counts from lig_mask and pocket_mask
+            ones = torch.ones(len(lig_mask), device=device)
+            n_nodes_per_sample = scatter_add(ones, lig_mask.to(device), dim=0)
+            p_nodes_per_sample = scatter_add(torch.ones(len(pocket_mask), device=device),
+                                pocket_mask.to(device), dim=0)
+
+            data = {
+                'lig_coords': xh_lig[:, :self.x_dims].to(device),
+                'lig_one_hot': xh_lig[:, self.x_dims:].to(device),
+                'num_lig_atoms': n_nodes_per_sample.to(torch.int64),
+                'lig_mask': lig_mask.to(torch.int64),
+                'pocket_coords': xh_pocket[:, :self.x_dims].to(device),
+                'pocket_one_hot': xh_pocket[:, self.x_dims:].to(device),
+                'num_pocket_nodes': p_nodes_per_sample.to(torch.int64),
+                'pocket_mask': pocket_mask.to(torch.int64),
+                'names': ['gen'] * len(p_nodes_per_sample)
+            }
+
+            # Compute negative log-likelihood estimate per sample using the model's forward
+            # It is expected that self.forward returns (nll, info)
+            nll, info = self.forward(data)
+
+            # ensure tensors
+            if isinstance(nll, tuple) or isinstance(nll, list):
+                nll = torch.stack(nll).to(device)
+
+            # nll should be a tensor with one value per sample
+            nll = nll.to(device).view(-1)
+
+            # normalize rewards (optional but often helps)
+            rewards_mean = rewards.mean().item()
+            self.rl_baseline = baseline_decay * self.rl_baseline + (1.0 - baseline_decay) * rewards_mean
+
+            # Policy-gradient surrogate loss:
+            # maximize E[R log p] -> minimize loss = -E[R log p]
+            # using log p ~= -NLL gives loss = mean((baseline - R) * NLL)
+            loss = torch.mean((self.rl_baseline - rewards) * nll)
+
+            optimizer.zero_grad()
+            loss.backward()
+            if clip_grad_val is not None:
+                torch.nn.utils.clip_grad_norm_(self.ddpm.parameters(), clip_grad_val)
+            optimizer.step()
+
+            # Logging info (printed; user can adapt to use self.log)
+            if (step + 1) % max(1, n_steps // 10) == 0 or step == 0:
+                print(f"RL step {step+1}/{n_steps}: loss={loss.item():.4f}, mean_reward={rewards_mean:.4f}, baseline={self.rl_baseline:.4f}")
+
+        return {'final_baseline': self.rl_baseline}
+
+    def _default_validity_reward(self, rdkit_mols):
+        """Default reward: 1.0 for chemically valid molecules (after light sanitization), 0.0 otherwise."""
+        from analysis.molecule_builder import process_molecule
+        import torch
+        rewards = []
+        for m in rdkit_mols:
+            if m is None:
+                rewards.append(0.0)
+                continue
+            proc = process_molecule(m, sanitize=True, relax_iter=0, largest_frag=False)
+            rewards.append(1.0 if proc is not None else 0.0)
+        return torch.tensor(rewards, dtype=torch.float32)
+
+    def _qed_sas_reward(self, rdkit_mols):
+        """Reward = QED - SAScore for each molecule. Higher is better (maximize QED, minimize SAS)."""
+        from analysis.metrics import MoleculeProperties
+        import torch
+        props = MoleculeProperties()
+        rewards = []
+        for m in rdkit_mols:
+            if m is None:
+                rewards.append(0.0)
+                continue
+            try:
+                qed = props.calculate_qed(m)
+                sas = props.calculate_sa(m)
+                reward = float(qed) - float(sas)
+                # reward = self._default_validity_reward(rdkit_mols)
+            except Exception:
+                reward = self._default_validity_reward(rdkit_mols)
+                # reward = 0.0
+            rewards.append(reward)
+        return torch.tensor(rewards, dtype=torch.float32)
+
+    def get_epsilons(self, data):
+        """
+        Returns the sampled noise (epsilons) and predicted noise (pred_eps) for a batch.
+        """
+        ligand, pocket = self.get_ligand_and_pocket(data)
+        # Call DDPM with return_info=True and a flag to return noise details
+        # You may need to update your DDPM model to support this if not already
+        result = self.ddpm(ligand, pocket, return_info=True, return_epsilons=True)
+        # result should be a tuple: (..., info)
+        info = result[-1]
+        epsilons = info.get('epsilons', None)
+        pred_eps = info.get('pred_eps', None)
+        return epsilons, pred_eps
 
 class WeightSchedule:
     def __init__(self, T, max_weight, mode='linear'):
